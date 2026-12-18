@@ -18,6 +18,7 @@ from typing import Optional
 from pymodbus.client import ModbusTcpClient
 
 from app.config import settings
+from app.Http.Controllers.RelayController import modbus_lock
 from app.Services.DetectionService import detection_service
 
 logger = logging.getLogger(__name__)
@@ -156,7 +157,22 @@ class RadarService:
             self._client_key = key
         return self._client
 
+    def _shares_modbus_device(self) -> bool:
+        return (
+            settings.RADAR_HOST == settings.MODBUS_HOST
+            and settings.RADAR_PORT == settings.MODBUS_PORT
+        )
+
     def _poll_once(self) -> dict[str, bool]:
+        if self._shares_modbus_device():
+            with modbus_lock:
+                try:
+                    return self._poll_with_client()
+                finally:
+                    self._close_client()
+        return self._poll_with_client()
+
+    def _poll_with_client(self) -> dict[str, bool]:
         client = self._ensure_client()
         if not client.connected:
             if not client.connect():
