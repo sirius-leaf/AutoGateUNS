@@ -8,6 +8,7 @@ from datetime import datetime
 
 from fastapi import HTTPException
 from pymodbus.client import ModbusTcpClient
+from contextlib import contextmanager
 
 from app.Http.Requests.RelayRequest import RelayControlRequest, RelayControlResponse
 from app.config import settings
@@ -19,9 +20,13 @@ logger = logging.getLogger(__name__)
 class RelayController:
     @staticmethod
     def control(payload: RelayControlRequest, triggered_by: str = "manual") -> RelayControlResponse:
-        """Kontrol channel modbus relay."""
+        client = None
         try:
-            client = ModbusTcpClient(settings.MODBUS_HOST, port=settings.MODBUS_PORT)
+            client = ModbusTcpClient(
+                settings.MODBUS_HOST,
+                port=settings.MODBUS_PORT,
+                timeout=3,  # tambahan: jangan menunggu selamanya
+            )
 
             if not client.connect():
                 raise HTTPException(
@@ -31,7 +36,6 @@ class RelayController:
 
             address = max(payload.channel - 1, 0)
             result = client.write_coil(address, payload.status)
-            client.close()
 
             if result.isError():
                 raise HTTPException(
@@ -45,8 +49,6 @@ class RelayController:
                     "INSERT INTO relay_logs (channel, status, triggered_by) VALUES (?, ?, ?)",
                     (payload.channel, int(payload.status), triggered_by),
                 )
-
-                # Update device_status
                 now = datetime.utcnow().isoformat()
                 if payload.channel == 1:
                     conn.execute(
@@ -71,6 +73,13 @@ class RelayController:
         except Exception as e:
             logger.error(f"Modbus error: {e}")
             raise HTTPException(status_code=500, detail=f"Error internal: {e}")
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
 
     @staticmethod
     async def open_and_close_delayed(channel: int, delay_seconds: int = 15, close_channel: int | None = None):
@@ -112,12 +121,6 @@ class RelayController:
 
     @staticmethod
     async def toggle_relay(direction: str) -> RelayControlResponse:
-        """
-        Toggle status gate (Always Open Mode):
-        - Menggunakan CAMERA_IN_RELAY_OPEN (masuk) atau CAMERA_OUT_RELAY_OPEN (keluar).
-        - Jika saat ini OFF: Mengubah open_ch menjadi ON (Gate terbuka terus).
-        - Jika saat ini ON: Mengubah open_ch menjadi OFF, lalu mengirim pulse 1s ke close_ch untuk menutup gate.
-        """
         direction_clean = direction.lower().strip()
         if direction_clean == "masuk":
             open_ch = settings.CAMERA_IN_RELAY_OPEN
@@ -126,57 +129,50 @@ class RelayController:
             open_ch = settings.CAMERA_OUT_RELAY_OPEN
             close_ch = settings.CAMERA_OUT_RELAY_CLOSE
         else:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Direction '{direction}' tidak valid. Harus 'masuk' atau 'keluar'."
-            )
+            raise HTTPException(status_code=400, detail="Direction tidak valid")
 
-        client = ModbusTcpClient(settings.MODBUS_HOST, port=settings.MODBUS_PORT)
-        if not client.connect():
-            raise HTTPException(
-                status_code=503,
-                detail=f"Gagal terhubung ke Modbus Relay di {settings.MODBUS_HOST}:{settings.MODBUS_PORT}"
-            )
+        client = ModbusTcpClient(
+            settings.MODBUS_HOST,
+            port=settings.MODBUS_PORT,
+            timeout=3,
+        )
 
-        address = max(open_ch - 1, 0)
-        current_status = False
         try:
-            read_result = client.read_coils(address, count=1)
-            if not read_result.isError() and hasattr(read_result, 'bits') and len(read_result.bits) > 0:
-                current_status = read_result.bits[0]
-        except Exception as e:
-            logger.warning(f"Gagal membaca status coil channel {open_ch}: {e}")
+            if not client.connect():
+                raise HTTPException(status_code=503, detail="Gagal terhubung ke Modbus Relay")
+
+            address = max(open_ch - 1, 0)
+            current_status = False
+            try:
+                read_result = client.read_coils(address, count=1)
+                if not read_result.isError() and hasattr(read_result, 'bits') and len(read_result.bits) > 0:
+                    current_status = read_result.bits[0]
+            except Exception as e:
+                logger.warning(f"Gagal membaca status coil channel {open_ch}: {e}")
+
+            if not current_status:
+                return RelayController.control(
+                    RelayControlRequest(channel=open_ch, status=True),
+                    triggered_by=f"always_open_on_{direction_clean}",
+                )
+            else:
+                res = RelayController.control(
+                    RelayControlRequest(channel=open_ch, status=False),
+                    triggered_by=f"always_open_off_{direction_clean}",
+                )
+                try:
+                    RelayController.control(
+                        RelayControlRequest(channel=close_ch, status=True),
+                        triggered_by=f"auto_close_after_toggle_{direction_clean}",
+                    )
+                    await asyncio.sleep(1.0)
+                    RelayController.control(
+                        RelayControlRequest(channel=close_ch, status=False),
+                        triggered_by=f"auto_close_after_toggle_{direction_clean}",
+                    )
+                except Exception as e:
+                    logger.error(f"Gagal memicu relay close channel {close_ch}: {e}")
+                return res
+
         finally:
             client.close()
-
-        if not current_status:
-            # Dari OFF ke ON: Hidupkan channel OPEN (Always Open)
-            return RelayController.control(
-                RelayControlRequest(channel=open_ch, status=True),
-                triggered_by=f"always_open_on_{direction_clean}",
-            )
-        else:
-            # Dari ON ke OFF: Matikan channel OPEN, kemudian trigger CLOSE (pulse 1s)
-            res = RelayController.control(
-                RelayControlRequest(channel=open_ch, status=False),
-                triggered_by=f"always_open_off_{direction_clean}",
-            )
-
-            # Trigger close gate (ON -> sleep 1s -> OFF)
-            try:
-                RelayController.control(
-                    RelayControlRequest(channel=close_ch, status=True),
-                    triggered_by=f"auto_close_after_toggle_{direction_clean}",
-                )
-                await asyncio.sleep(1.0)
-                RelayController.control(
-                    RelayControlRequest(channel=close_ch, status=False),
-                    triggered_by=f"auto_close_after_toggle_{direction_clean}",
-                )
-            except Exception as e:
-                logger.error(f"Gagal memicu relay close channel {close_ch} setelah toggle OFF: {e}")
-
-            return res
-
-
-
